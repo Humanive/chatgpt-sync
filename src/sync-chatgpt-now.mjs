@@ -31,11 +31,16 @@
 
 import { createDecipheriv, createHash, pbkdf2Sync } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import {
+  acquireArchiveLock,
+  regenerateArchiveIndex,
+  writeConversationToArchive,
+} from './archive.mjs';
 
 const DEFAULT_CONFIG_PATH = join(homedir(), '.config', 'chatgpt-sync', 'config.json');
 const DEFAULT_CURSOR_PATH = join(homedir(), '.cache', 'chatgpt-to-nmem', 'cursor.json');
@@ -621,7 +626,7 @@ async function cgFetchJson(url, token) {
     throw err;
   }
   const text = await res.text();
-  return { data: JSON.parse(text), bytes: Buffer.byteLength(text, 'utf8') };
+  return { data: JSON.parse(text), text, bytes: Buffer.byteLength(text, 'utf8') };
 }
 
 async function cgFetchWithRetry(url, authRef, tokenCachePath) {
@@ -936,7 +941,13 @@ const CLEAN_SYNC_ACTIONS = new Set([
   'empty',
 ]);
 
-export function computeNextCursorState({ existingCursor, runSnapshotUtc, results, dryRun }) {
+export function computeNextCursorState({
+  existingCursor,
+  runSnapshotUtc,
+  results,
+  dryRun,
+  indexFailed = false,
+}) {
   const nowIso = new Date().toISOString();
   const prevSynced = { ...(existingCursor?.synced_update_times || {}) };
   const pendingRetry = { ...(existingCursor?.pending_retry_ids || {}) };
@@ -1003,8 +1014,8 @@ export function computeNextCursorState({ existingCursor, runSnapshotUtc, results
 
   if (dryRun) {
     cursorHoldReason = 'dry_run';
-  } else if (errorCount > 0) {
-    cursorHoldReason = `errors:${errorCount}`;
+  } else if (errorCount > 0 || indexFailed) {
+    cursorHoldReason = indexFailed ? 'archive_index_error' : `errors:${errorCount}`;
   } else if (Number.isFinite(earliestUnfinalizedMs)) {
     const clampedUtc = new Date(earliestUnfinalizedMs - 1_000).toISOString();
     if (!prevCursorUtc || Date.parse(clampedUtc) > Date.parse(prevCursorUtc)) {
@@ -1037,6 +1048,7 @@ export async function syncOneConversation({
   listUpdateTime = null,
   fromPendingRetry = false,
   dryRun = false,
+  archiveDir = null,
   fetchDetail,
   reqNmem = createNmemClient(),
 }) {
@@ -1045,198 +1057,263 @@ export async function syncOneConversation({
   const detailRes = await fetchDetail(id);
   const detailMs = Math.round(performance.now() - tDetail);
 
-  const tExtract = performance.now();
   const raw = detailRes.data;
   const title = raw.title || '(Untitled)';
-  const extracted = extractFinalizedMessages(raw);
-  const messages = extracted.messages;
-  const extractMs = Math.round(performance.now() - tExtract);
 
-  const tRead = performance.now();
-  const stored = await readNmemMessages(threadId, reqNmem);
-  const nmemReadMs = Math.round(performance.now() - tRead);
+  // --- Destination 1: Local archive (raw JSON + cleaned JSON + rendered Markdown) ---
+  let archiveResult = { action: 'disabled', indexDirty: false };
+  let archiveError = null;
+  let archiveMs = 0;
+  if (archiveDir) {
+    const tArchWrite = performance.now();
+    try {
+      archiveResult = await writeConversationToArchive({
+        archiveDir,
+        raw,
+        rawText: detailRes.text,
+        dryRun,
+      });
+    } catch (e) {
+      archiveError = e.message;
+      archiveResult = { action: 'error', error: e.message, indexDirty: false };
+    }
+    archiveMs = Math.round(performance.now() - tArchWrite);
+  }
 
-  const plan = evaluateSyncPlan(stored, messages, { convId: id, allowBranchArchive: true });
-
-  let finalAction = plan.action;
+  // --- Destination 2: Local Nowledge Mem ---
+  let nmemError = null;
+  let extracted = null;
+  let stored = null;
+  let plan = null;
+  let finalAction = 'error';
   let written = 0;
   let replaced = 0;
   let archiveInfo = null;
   let pinnedDuplicateFallback = null;
   let activeBranchThreadId = null;
+  let extractMs = 0;
+  let nmemReadMs = 0;
   let nmemArchiveMs = 0;
   let nmemReconcileMs = 0;
   let nmemImportMs = 0;
   let nmemVerifyMs = 0;
 
-  if (!dryRun) {
-    if (plan.action === 'create' || plan.action === 'append') {
-      const payloadMsgs = plan.suffix.map(stripInternalMeta);
-      const tImp = performance.now();
-      written = await importInChunks({
-        threadId,
-        title,
-        messages: payloadMsgs,
-        startExpectedCount: stored?.length ?? 0,
-        reqNmem,
-      });
-      nmemImportMs = Math.round(performance.now() - tImp);
-    } else if (
-      plan.action === 'reconcile_tail' ||
-      plan.action === 'reconcile_and_append' ||
-      plan.action === 'reconcile_drop_duplicate_tail' ||
-      plan.action === 'reconcile_drop_duplicate_and_append' ||
-      plan.action === 'archive_branch_and_reconcile'
-    ) {
-      if (plan.action === 'archive_branch_and_reconcile') {
-        const tArch = performance.now();
-        archiveInfo = await ensureBranchArchive({
-          archiveThreadId: plan.archiveThreadId,
-          canonicalThreadId: threadId,
+  try {
+    const tExtract = performance.now();
+    extracted = extractFinalizedMessages(raw);
+    const messages = extracted.messages;
+    extractMs = Math.round(performance.now() - tExtract);
+
+    const tRead = performance.now();
+    stored = await readNmemMessages(threadId, reqNmem);
+    nmemReadMs = Math.round(performance.now() - tRead);
+
+    plan = evaluateSyncPlan(stored, messages, { convId: id, allowBranchArchive: true });
+    finalAction = plan.action;
+
+    if (!dryRun) {
+      if (plan.action === 'create' || plan.action === 'append') {
+        const payloadMsgs = plan.suffix.map(stripInternalMeta);
+        const tImp = performance.now();
+        written = await importInChunks({
+          threadId,
           title,
-          stored,
-          firstDiff: plan.firstDiff,
-          divergenceReason: plan.divergenceReason,
-          branchHash: plan.branchHash,
+          messages: payloadMsgs,
+          startExpectedCount: stored?.length ?? 0,
           reqNmem,
         });
-        nmemArchiveMs = Math.round(performance.now() - tArch);
-      }
-
-      const matchedCount = plan.action === 'archive_branch_and_reconcile' ? plan.firstDiff : plan.tailIdx;
-      const headPayload = plan.replacementHead ? [stripInternalMeta(plan.replacementHead)] : [];
-
-      let reconcileBlockedByMemory = false;
-      const tRec = performance.now();
-      let rec = null;
-      try {
-        rec = await reqNmem(`/threads/${threadId}/reconcile-tail`, {
-          matched_count: matchedCount,
-          messages: headPayload,
-          expected_tail_ids: plan.expectedTailIds,
-        });
-      } catch (e) {
-        if (isMemoryLinkedReconcileError(e)) {
-          reconcileBlockedByMemory = true;
-        } else {
-          throw e;
-        }
-      }
-      nmemReconcileMs = Math.round(performance.now() - tRec);
-
-      if (reconcileBlockedByMemory) {
-        if (
-          plan.action === 'reconcile_drop_duplicate_tail' ||
-          plan.action === 'reconcile_drop_duplicate_and_append'
-        ) {
-          const toAppend = [
-            ...(plan.replacementHead ? [stripInternalMeta(plan.replacementHead)] : []),
-            ...plan.suffix.map(stripInternalMeta),
-          ];
-          if (toAppend.length > 0) {
-            const tImp = performance.now();
-            written = await importInChunks({
-              threadId,
-              title,
-              messages: toAppend,
-              startExpectedCount: stored.length,
-              reqNmem,
-            });
-            nmemImportMs = Math.round(performance.now() - tImp);
-          }
-          finalAction = toAppend.length > 0 ? 'append_past_pinned_duplicate' : 'unchanged';
-          pinnedDuplicateFallback = {
-            reason: 'tail_linked_to_memories_preserved_in_place',
-            pinnedIndex: plan.tailIdx,
-          };
-        } else {
-          const activeHash = sha256(messages.map(({ role, content }) => [role, content])).slice(0, 12);
-          activeBranchThreadId = `chatgpt-${id}-active-${activeHash}`;
-          const existingActive = await readNmemMessages(activeBranchThreadId, reqNmem);
-          const fullPayload = messages.map(stripInternalMeta);
-          if (!existingActive) {
-            const tImp = performance.now();
-            written = await importInChunks({
-              threadId: activeBranchThreadId,
-              title: `${title} [Active Branch]`,
-              messages: fullPayload,
-              startExpectedCount: 0,
-              metadata: {
-                canonical_thread_id: threadId,
-                reason: 'canonical_tail_linked_to_memories',
-                branch_hash: activeHash,
-              },
-              reqNmem,
-            });
-            nmemImportMs = Math.round(performance.now() - tImp);
-          } else if (isStrictPrefix(existingActive, messages) && existingActive.length < messages.length) {
-            const tImp = performance.now();
-            written = await importInChunks({
-              threadId: activeBranchThreadId,
-              title: `${title} [Active Branch]`,
-              messages: fullPayload.slice(existingActive.length),
-              startExpectedCount: existingActive.length,
-              reqNmem,
-            });
-            nmemImportMs = Math.round(performance.now() - tImp);
-          }
-          finalAction = 'sync_active_branch_thread';
-        }
-      } else {
-        const expectedAfterRec = matchedCount + headPayload.length;
-        if (
-          !rec.success ||
-          rec.messages_replaced !== plan.expectedTailIds.length ||
-          rec.total_messages !== expectedAfterRec
-        ) {
-          throw new Error(
-            `Tail reconciliation mismatch for ${threadId}: replaced=${rec.messages_replaced}, total=${rec.total_messages}, expected=${expectedAfterRec}`
-          );
-        }
-        replaced = rec.messages_replaced;
-        written += headPayload.length;
-
-        if (plan.suffix.length > 0) {
-          const suffixPayload = plan.suffix.map(stripInternalMeta);
-          const tImp = performance.now();
-          written += await importInChunks({
-            threadId,
+        nmemImportMs = Math.round(performance.now() - tImp);
+      } else if (
+        plan.action === 'reconcile_tail' ||
+        plan.action === 'reconcile_and_append' ||
+        plan.action === 'reconcile_drop_duplicate_tail' ||
+        plan.action === 'reconcile_drop_duplicate_and_append' ||
+        plan.action === 'archive_branch_and_reconcile'
+      ) {
+        if (plan.action === 'archive_branch_and_reconcile') {
+          const tArch = performance.now();
+          archiveInfo = await ensureBranchArchive({
+            archiveThreadId: plan.archiveThreadId,
+            canonicalThreadId: threadId,
             title,
-            messages: suffixPayload,
-            startExpectedCount: expectedAfterRec,
+            stored,
+            firstDiff: plan.firstDiff,
+            divergenceReason: plan.divergenceReason,
+            branchHash: plan.branchHash,
             reqNmem,
           });
-          nmemImportMs = Math.round(performance.now() - tImp);
+          nmemArchiveMs = Math.round(performance.now() - tArch);
+        }
+
+        const matchedCount = plan.action === 'archive_branch_and_reconcile' ? plan.firstDiff : plan.tailIdx;
+        const headPayload = plan.replacementHead ? [stripInternalMeta(plan.replacementHead)] : [];
+
+        let reconcileBlockedByMemory = false;
+        const tRec = performance.now();
+        let rec = null;
+        try {
+          rec = await reqNmem(`/threads/${threadId}/reconcile-tail`, {
+            matched_count: matchedCount,
+            messages: headPayload,
+            expected_tail_ids: plan.expectedTailIds,
+          });
+        } catch (e) {
+          if (isMemoryLinkedReconcileError(e)) {
+            reconcileBlockedByMemory = true;
+          } else {
+            throw e;
+          }
+        }
+        nmemReconcileMs = Math.round(performance.now() - tRec);
+
+        if (reconcileBlockedByMemory) {
+          if (
+            plan.action === 'reconcile_drop_duplicate_tail' ||
+            plan.action === 'reconcile_drop_duplicate_and_append'
+          ) {
+            const toAppend = [
+              ...(plan.replacementHead ? [stripInternalMeta(plan.replacementHead)] : []),
+              ...plan.suffix.map(stripInternalMeta),
+            ];
+            if (toAppend.length > 0) {
+              const tImp = performance.now();
+              written = await importInChunks({
+                threadId,
+                title,
+                messages: toAppend,
+                startExpectedCount: stored.length,
+                reqNmem,
+              });
+              nmemImportMs = Math.round(performance.now() - tImp);
+            }
+            finalAction = toAppend.length > 0 ? 'append_past_pinned_duplicate' : 'unchanged';
+            pinnedDuplicateFallback = {
+              reason: 'tail_linked_to_memories_preserved_in_place',
+              pinnedIndex: plan.tailIdx,
+            };
+          } else {
+            // Stable single companion thread per memory-linked canonical conversation so
+            // subsequent turns append cleanly instead of creating new threads per turn.
+            activeBranchThreadId = `chatgpt-${id}-active`;
+            const existingActive = await readNmemMessages(activeBranchThreadId, reqNmem);
+            const fullPayload = messages.map(stripInternalMeta);
+            if (!existingActive) {
+              const tImp = performance.now();
+              written = await importInChunks({
+                threadId: activeBranchThreadId,
+                title: `${title} [Active Branch]`,
+                messages: fullPayload,
+                startExpectedCount: 0,
+                metadata: {
+                  canonical_thread_id: threadId,
+                  reason: 'canonical_tail_linked_to_memories',
+                },
+                reqNmem,
+              });
+              nmemImportMs = Math.round(performance.now() - tImp);
+            } else if (isStrictPrefix(existingActive, messages)) {
+              if (existingActive.length < messages.length) {
+                const tImp = performance.now();
+                written = await importInChunks({
+                  threadId: activeBranchThreadId,
+                  title: `${title} [Active Branch]`,
+                  messages: fullPayload.slice(existingActive.length),
+                  startExpectedCount: existingActive.length,
+                  reqNmem,
+                });
+                nmemImportMs = Math.round(performance.now() - tImp);
+              }
+            } else {
+              const activePlan = evaluateSyncPlan(existingActive, messages, {
+                convId: `${id}-active`,
+                allowBranchArchive: true,
+              });
+              if (activePlan.action === 'reconcile_tail' || activePlan.action === 'reconcile_and_append') {
+                const recAct = await reqNmem(`/threads/${activeBranchThreadId}/reconcile-tail`, {
+                  matched_count: activePlan.tailIdx,
+                  messages: [stripInternalMeta(activePlan.replacementHead)],
+                  expected_tail_ids: activePlan.expectedTailIds,
+                });
+                if (!recAct.success) throw new Error(`Active branch reconcile failed for ${activeBranchThreadId}`);
+                replaced = recAct.messages_replaced;
+                written = 1;
+                if (activePlan.suffix.length > 0) {
+                  written += await importInChunks({
+                    threadId: activeBranchThreadId,
+                    title: `${title} [Active Branch]`,
+                    messages: activePlan.suffix.map(stripInternalMeta),
+                    startExpectedCount: existingActive.length,
+                    reqNmem,
+                  });
+                }
+              }
+            }
+            finalAction = 'sync_active_branch_thread';
+          }
+        } else {
+          const expectedAfterRec = matchedCount + headPayload.length;
+          if (
+            !rec.success ||
+            rec.messages_replaced !== plan.expectedTailIds.length ||
+            rec.total_messages !== expectedAfterRec
+          ) {
+            throw new Error(
+              `Tail reconciliation mismatch for ${threadId}: replaced=${rec.messages_replaced}, total=${rec.total_messages}, expected=${expectedAfterRec}`
+            );
+          }
+          replaced = rec.messages_replaced;
+          written += headPayload.length;
+
+          if (plan.suffix.length > 0) {
+            const suffixPayload = plan.suffix.map(stripInternalMeta);
+            const tImp = performance.now();
+            written += await importInChunks({
+              threadId,
+              title,
+              messages: suffixPayload,
+              startExpectedCount: expectedAfterRec,
+              reqNmem,
+            });
+            nmemImportMs = Math.round(performance.now() - tImp);
+          }
+        }
+      }
+
+      if (
+        [
+          'create',
+          'append',
+          'reconcile_tail',
+          'reconcile_and_append',
+          'reconcile_drop_duplicate_tail',
+          'reconcile_drop_duplicate_and_append',
+          'append_past_pinned_duplicate',
+          'archive_branch_and_reconcile',
+          'sync_active_branch_thread',
+        ].includes(finalAction)
+      ) {
+        const verifyTid = activeBranchThreadId || threadId;
+        const tVer = performance.now();
+        const readback = await readNmemMessages(verifyTid, reqNmem);
+        nmemVerifyMs = Math.round(performance.now() - tVer);
+        if (!readback) throw new Error(`Readback missing for ${verifyTid}`);
+        const alignVerify = alignStoredToLive(readback, messages);
+        if (!alignVerify.alignedAllStored || alignVerify.matchedLiveCount !== messages.length) {
+          throw new Error(
+            `Readback verification failed for ${verifyTid}: stored=${readback.length}, matchedStored=${alignVerify.matchedStoredCount}, matchedLive=${alignVerify.matchedLiveCount}, expectedLive=${messages.length}`
+          );
         }
       }
     }
-
-    if (
-      [
-        'create',
-        'append',
-        'reconcile_tail',
-        'reconcile_and_append',
-        'reconcile_drop_duplicate_tail',
-        'reconcile_drop_duplicate_and_append',
-        'append_past_pinned_duplicate',
-        'archive_branch_and_reconcile',
-        'sync_active_branch_thread',
-      ].includes(finalAction)
-    ) {
-      const verifyTid = activeBranchThreadId || threadId;
-      const tVer = performance.now();
-      const readback = await readNmemMessages(verifyTid, reqNmem);
-      nmemVerifyMs = Math.round(performance.now() - tVer);
-      if (!readback) throw new Error(`Readback missing for ${verifyTid}`);
-      const alignVerify = alignStoredToLive(readback, messages);
-      if (!alignVerify.alignedAllStored || alignVerify.matchedLiveCount !== messages.length) {
-        throw new Error(
-          `Readback verification failed for ${verifyTid}: stored=${readback.length}, matchedStored=${alignVerify.matchedStoredCount}, matchedLive=${alignVerify.matchedLiveCount}, expectedLive=${messages.length}`
-        );
-      }
-    }
+  } catch (e) {
+    nmemError = e.message;
+    finalAction = 'error';
   }
+
+  const combinedErrors = [];
+  if (archiveError) combinedErrors.push(`archive: ${archiveError}`);
+  if (nmemError) combinedErrors.push(`nowledge: ${nmemError}`);
+  const overallAction = combinedErrors.length > 0 ? 'error' : finalAction;
 
   return {
     id,
@@ -1245,15 +1322,22 @@ export async function syncOneConversation({
     listUpdateTime,
     ...(fromPendingRetry ? { fromPendingRetry: true } : {}),
     rawBytes: detailRes.bytes,
-    totalMessages: messages.length,
+    totalMessages: extracted?.messages.length ?? 0,
     storedMessages: stored?.length ?? 0,
-    action: finalAction,
-    ...(plan.conflictReason ? { conflictReason: plan.conflictReason } : {}),
-    ...(plan.reconcileEvidence ? { reconcileEvidence: plan.reconcileEvidence } : {}),
+    action: overallAction,
+    ...(combinedErrors.length > 0
+      ? {
+          error: combinedErrors.join(' | '),
+          nowledgeAction: nmemError ? 'error' : finalAction,
+        }
+      : {}),
+    archive: archiveResult,
+    ...(plan?.conflictReason ? { conflictReason: plan.conflictReason } : {}),
+    ...(plan?.reconcileEvidence ? { reconcileEvidence: plan.reconcileEvidence } : {}),
     ...(pinnedDuplicateFallback ? { pinnedDuplicateFallback } : {}),
-    ...(plan.pinnedDuplicateIndices?.length ? { pinnedDuplicateIndices: plan.pinnedDuplicateIndices } : {}),
+    ...(plan?.pinnedDuplicateIndices?.length ? { pinnedDuplicateIndices: plan.pinnedDuplicateIndices } : {}),
     ...(activeBranchThreadId ? { activeBranchThreadId } : {}),
-    ...(plan.action === 'archive_branch_and_reconcile'
+    ...(plan?.action === 'archive_branch_and_reconcile'
       ? {
           branchArchive: {
             archiveThreadId: plan.archiveThreadId,
@@ -1265,24 +1349,24 @@ export async function syncOneConversation({
           },
         }
       : {}),
-    hasUnfinalizedTail: extracted.hasUnfinalizedTail,
-    ...(extracted.hasUnfinalizedTail
+    hasUnfinalizedTail: extracted?.hasUnfinalizedTail ?? false,
+    ...(extracted?.hasUnfinalizedTail
       ? {
           unfinalizedTailStatus: extracted.unfinalizedTailStatus,
           heldBackMessages: extracted.heldBackMessages,
         }
       : {}),
-    ...(extracted.skippedHiddenDuplicateNodes > 0
+    ...(extracted?.skippedHiddenDuplicateNodes > 0
       ? { skippedHiddenDuplicateNodes: extracted.skippedHiddenDuplicateNodes }
       : {}),
-    ...(extracted.frozenHistoricalNonTerminal > 0
+    ...(extracted?.frozenHistoricalNonTerminal > 0
       ? { frozenHistoricalNonTerminal: extracted.frozenHistoricalNonTerminal }
       : {}),
     replaced: dryRun ? 0 : replaced,
     written: dryRun ? 0 : written,
-    pending: (plan.suffix?.length ?? 0) + (plan.replacementHead ? 1 : 0),
+    pending: (plan?.suffix?.length ?? 0) + (plan?.replacementHead ? 1 : 0),
     dryRun,
-    timingsMs: { detailMs, extractMs, nmemReadMs, nmemArchiveMs, nmemReconcileMs, nmemImportMs, nmemVerifyMs },
+    timingsMs: { detailMs, archiveMs, extractMs, nmemReadMs, nmemArchiveMs, nmemReconcileMs, nmemImportMs, nmemVerifyMs },
   };
 }
 
@@ -1404,81 +1488,131 @@ async function main() {
 
   const results = [];
   let hadFailure = false;
-  for (const item of targetItems) {
-    try {
-      const res = await syncOneConversation({
-        id: item.id,
-        listUpdateTime: item.update_time,
-        fromPendingRetry: item.fromPendingRetry,
-        dryRun: opts.dryRun,
-        fetchDetail: (id) =>
-          cgFetchWithRetry(`https://chatgpt.com/backend-api/conversation/${id}`, authRef, cfg.tokenCachePath),
-        reqNmem,
-      });
-      results.push(res);
-    } catch (e) {
-      hadFailure = true;
-      results.push({
-        id: item.id,
-        threadId: `chatgpt-${item.id}`,
-        listUpdateTime: item.update_time,
-        ...(item.fromPendingRetry ? { fromPendingRetry: true } : {}),
-        action: 'error',
-        error: e.message,
-      });
+  let archiveIndexResult = null;
+  let indexFailed = false;
+  let lock = null;
+
+  try {
+    if (cfg.archiveDir && !opts.dryRun) {
+      lock = await acquireArchiveLock(cfg.archiveDir);
     }
-  }
 
-  const next = computeNextCursorState({
-    existingCursor,
-    runSnapshotUtc,
-    results,
-    dryRun: opts.dryRun,
-  });
-  if (!opts.dryRun) {
-    await saveCursorFile(cursorPath, next.state);
-  }
+    for (const item of targetItems) {
+      try {
+        const res = await syncOneConversation({
+          id: item.id,
+          listUpdateTime: item.update_time,
+          fromPendingRetry: item.fromPendingRetry,
+          dryRun: opts.dryRun,
+          archiveDir: cfg.archiveDir,
+          fetchDetail: (id) =>
+            cgFetchWithRetry(`https://chatgpt.com/backend-api/conversation/${id}`, authRef, cfg.tokenCachePath),
+          reqNmem,
+        });
+        if (res.action === 'error') hadFailure = true;
+        results.push(res);
+      } catch (e) {
+        hadFailure = true;
+        results.push({
+          id: item.id,
+          threadId: `chatgpt-${item.id}`,
+          listUpdateTime: item.update_time,
+          ...(item.fromPendingRetry ? { fromPendingRetry: true } : {}),
+          action: 'error',
+          error: e.message,
+        });
+      }
+    }
 
-  const summary = {
-    mode: 'incremental',
-    auth: { source: authRef.current.source, ms: authRef.current.ms },
-    listMs,
-    pagesFetched: listed.pagesFetched,
-    totalMs: Math.round(performance.now() - tStart),
-    cursor: {
-      path: cursorPath,
-      previousCursorUtc: existingCursor?.cursor_utc || null,
-      cutoffUsedUtc: cutoffInfo.cutoffUtc,
-      cutoffSource: cutoffInfo.source,
-      overlapMs: CURSOR_OVERLAP_MS,
+    if (cfg.archiveDir && !opts.dryRun) {
+      let indexMissing = false;
+      try {
+        await stat(join(cfg.archiveDir, 'INDEX.md'));
+      } catch {
+        indexMissing = true;
+      }
+      const anyIndexDirty = results.some((r) => r.archive?.indexDirty);
+      if (anyIndexDirty || indexMissing) {
+        const tIdx = performance.now();
+        try {
+          const idx = await regenerateArchiveIndex(cfg.archiveDir);
+          archiveIndexResult = { ...idx, regenerated: true, ms: Math.round(performance.now() - tIdx) };
+        } catch (e) {
+          indexFailed = true;
+          hadFailure = true;
+          archiveIndexResult = { regenerated: false, error: e.message };
+        }
+      } else {
+        archiveIndexResult = { regenerated: false, reason: 'no_archive_changes' };
+      }
+    }
+
+    const next = computeNextCursorState({
+      existingCursor,
       runSnapshotUtc,
-      nextCursorUtc: next.state.cursor_utc,
-      cursorAdvanced: next.cursorAdvanced,
-      cursorHoldReason: next.cursorHoldReason,
-      skippedByCursorCache,
-      pendingRetryCount: next.pendingRetryCount,
-      pendingRetryIds: Object.keys(next.state.pending_retry_ids),
-    },
-    counts: {
-      processed: results.length,
-      created: results.filter((r) => r.action === 'create').length,
-      appended: results.filter((r) => r.action === 'append').length,
-      reconciledStreamingTail: results.filter((r) => r.action === 'reconcile_tail' || r.action === 'reconcile_and_append').length,
-      reconciledDuplicateTail: results.filter((r) => r.action === 'reconcile_drop_duplicate_tail' || r.action === 'reconcile_drop_duplicate_and_append').length,
-      appendedPastPinnedDuplicate: results.filter((r) => r.action === 'append_past_pinned_duplicate').length,
-      archivedAndReconciled: results.filter((r) => r.action === 'archive_branch_and_reconcile').length,
-      syncedActiveBranch: results.filter((r) => r.action === 'sync_active_branch_thread').length,
-      unchanged: results.filter((r) => r.action === 'unchanged').length,
-      conflicts: results.filter((r) => r.action === 'conflict').length,
-      errors: results.filter((r) => r.action === 'error').length,
-      unfinalizedTails: results.filter((r) => r.hasUnfinalizedTail).length,
-    },
-    results,
-  };
+      results,
+      dryRun: opts.dryRun,
+      indexFailed,
+    });
+    if (!opts.dryRun) {
+      await saveCursorFile(cursorPath, next.state);
+    }
 
-  console.log(JSON.stringify(summary, null, 2));
-  if (hadFailure) {
-    process.exitCode = 1;
+    const summary = {
+      mode: 'incremental',
+      auth: { source: authRef.current.source, ms: authRef.current.ms },
+      listMs,
+      pagesFetched: listed.pagesFetched,
+      totalMs: Math.round(performance.now() - tStart),
+      archive: cfg.archiveDir
+        ? {
+            enabled: true,
+            dir: cfg.archiveDir,
+            created: results.filter((r) => r.archive?.action === 'created').length,
+            overwritten: results.filter((r) => r.archive?.action === 'overwritten').length,
+            rawOnlyUpdated: results.filter((r) => r.archive?.action === 'raw_only_updated').length,
+            skippedNoChange: results.filter((r) => r.archive?.action === 'skipped_no_change').length,
+            errors: results.filter((r) => r.archive?.action === 'error').length,
+            ...(archiveIndexResult ? { index: archiveIndexResult } : {}),
+          }
+        : { enabled: false },
+      cursor: {
+        path: cursorPath,
+        previousCursorUtc: existingCursor?.cursor_utc || null,
+        cutoffUsedUtc: cutoffInfo.cutoffUtc,
+        cutoffSource: cutoffInfo.source,
+        overlapMs: CURSOR_OVERLAP_MS,
+        runSnapshotUtc,
+        nextCursorUtc: next.state.cursor_utc,
+        cursorAdvanced: next.cursorAdvanced,
+        cursorHoldReason: next.cursorHoldReason,
+        skippedByCursorCache,
+        pendingRetryCount: next.pendingRetryCount,
+        pendingRetryIds: Object.keys(next.state.pending_retry_ids),
+      },
+      counts: {
+        processed: results.length,
+        created: results.filter((r) => r.action === 'create').length,
+        appended: results.filter((r) => r.action === 'append').length,
+        reconciledStreamingTail: results.filter((r) => r.action === 'reconcile_tail' || r.action === 'reconcile_and_append').length,
+        reconciledDuplicateTail: results.filter((r) => r.action === 'reconcile_drop_duplicate_tail' || r.action === 'reconcile_drop_duplicate_and_append').length,
+        appendedPastPinnedDuplicate: results.filter((r) => r.action === 'append_past_pinned_duplicate').length,
+        archivedAndReconciled: results.filter((r) => r.action === 'archive_branch_and_reconcile').length,
+        syncedActiveBranch: results.filter((r) => r.action === 'sync_active_branch_thread').length,
+        unchanged: results.filter((r) => r.action === 'unchanged').length,
+        conflicts: results.filter((r) => r.action === 'conflict').length,
+        errors: results.filter((r) => r.action === 'error').length,
+        unfinalizedTails: results.filter((r) => r.hasUnfinalizedTail).length,
+      },
+      results,
+    };
+
+    console.log(JSON.stringify(summary, null, 2));
+    if (hadFailure) {
+      process.exitCode = 1;
+    }
+  } finally {
+    if (lock) await lock.release();
   }
 }
 

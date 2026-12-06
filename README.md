@@ -1,17 +1,21 @@
 # chatgpt-sync
 
-Fast, zero-dependency, on-demand incremental sync from ChatGPT (`chatgpt.com/backend-api`) into local [Nowledge Mem](https://nowledge.co/) (`127.0.0.1:14242`).
+Fast, zero-dependency, on-demand incremental sync from ChatGPT (`chatgpt.com/backend-api`) into **both** a local file archive (`<YYYY-MM-DD>/{raw,json,md}/` + `INDEX.md`) and local [Nowledge Mem](https://nowledge.co/) (`127.0.0.1:14242`) from a **single fetch per changed conversation**.
 
 ## Features
 
-- **No-argument incremental sync:** Running `chatgpt-sync` fetches only conversations created or updated since the last successful durable cursor (with a 5 s overlap buffer and automatic retry queue for unfinished/failed items).
-- **Zero-loss branch & streaming safety:**
-  - Stops before unfinalized (`in_progress`) assistant messages in the active turn—never skips an unfinished middle message to append later turns.
-  - Filters ChatGPT's ephemeral `is_visually_hidden_from_conversation` widget duplicate-suffix leaves only when verbatim contained at the end of the preceding assistant message.
-  - Safely reconciles previously stored truncated streaming tails or dropped duplicate-suffix leaves via `POST /threads/{id}/reconcile-tail` with `expected_tail_ids` optimistic concurrency.
-  - Preserves Nowledge Mem memory-linked tail provenance (`append_past_pinned_duplicate` for zero-loss duplicate leaves; companion `chatgpt-<uuid>-active-<hash12>` thread if a diverged canonical tail is linked to memories).
-  - Never blindly overwrites genuine edited/regenerated branches—archives the full stored branch to `chatgpt-<uuid>-branch-<hash12>` and verifies readback before reconciling the canonical thread.
-- **No browser automation, agents, or external npm dependencies:** Pure Node.js 24+ ESM using built-in `fetch`, `node:crypto`, and `node:sqlite`.
+- **No-argument incremental sync:** Running `chatgpt-sync` fetches only conversations created or updated since the last successful durable cursor (5 s overlap buffer + automatic retry queue for unfinished/failed items).
+- **Single fetch → dual destination:**
+  1. **Local Archive** (when `archiveDir` / `CHATGPT_SYNC_ARCHIVE_DIR` is configured):
+     - Writes lossless raw ChatGPT JSON (`<YYYY-MM-DD>/raw/<title>_<id8>_对话.raw.json`), cleaned JSON (`json/`), and LaTeX-normalized Markdown (`md/`) with `content_hash` deduplication.
+     - Atomically regenerates `INDEX.md` only when archive files changed.
+     - Uses POSIX atomic temp+rename writes (hidden non-`.json`/non-`.md` temp names) + advisory `.chatgpt-sync.lock` for safe concurrent coordination.
+  2. **Local Nowledge Mem** (`127.0.0.1:14242`):
+     - Finalized-prefix import (holds back active `in_progress` assistant turns; skips ChatGPT's ephemeral `is_visually_hidden_from_conversation` exact-suffix leaves).
+     - Evidence-based tail reconciliation (`POST /threads/{id}/reconcile-tail` with `expected_tail_ids` optimistic concurrency), preserving memory-linked tail provenance (`append_past_pinned_duplicate` or stable `chatgpt-<uuid>-active` companion thread).
+     - Never blindly overwrites genuine edited/regenerated branches—archives the full stored branch (`chatgpt-<uuid>-branch-<hash12>`) and verifies readback before reconciling.
+- **Verified dual-destination cursor:** Advances `cursor_utc` and marks a conversation synced only after **both** configured destinations succeed and verify readback. Partial failures retry idempotently on the next run.
+- **Zero external npm dependencies:** Pure Node.js 24+ ESM (`fetch`, `node:crypto`, `node:sqlite`).
 
 ## Requirements
 
@@ -21,36 +25,36 @@ Fast, zero-dependency, on-demand incremental sync from ChatGPT (`chatgpt.com/bac
 
 ## Installation
 
+Recommended (no npm publish required): symlink the executable launcher onto `$HOME/.local/bin`:
+
 ```bash
 chmod +x ./bin/chatgpt-sync
 ln -sf "$(pwd)/bin/chatgpt-sync" "$HOME/.local/bin/chatgpt-sync"
 ```
 
-Verify `$HOME/.local/bin` is on your `PATH`, then run:
-
-```bash
-chatgpt-sync --help
-```
+Alternative local install options (without publishing to npm):
+- `npm link` from the repo root (installs `chatgpt-sync` into your Node global `bin/`)
+- Direct invocation: `node --no-warnings /path/to/chatgpt-sync/src/sync-chatgpt-now.mjs`
 
 ## Usage
 
 ```bash
-# Default: incrementally sync all new/updated conversations since last successful run
+# Default: incrementally sync all new/updated conversations to local archive + Nowledge Mem
 chatgpt-sync
 
-# Preview planned actions without writing to Nowledge Mem or advancing cursor
+# Preview planned actions without writing files, Nowledge threads, or advancing cursor
 chatgpt-sync --dry-run
 
 # Force refresh of cached ChatGPT JWT from local browser session cookies
 chatgpt-sync --refresh-auth
 
-# Use a custom cursor or config path
+# Override cursor or local config path
 chatgpt-sync --cursor /path/to/cursor.json --config /path/to/config.json
 ```
 
 ## Configuration (Environment or Local File)
 
-All machine-specific paths and proxy settings live outside the repository, either as environment variables or in an optional untracked local JSON file at `~/.config/chatgpt-sync/config.json` (mode `0600`):
+All machine-specific paths and proxy settings live outside the repository in environment variables or an optional untracked local JSON file at `~/.config/chatgpt-sync/config.json` (mode `0600`):
 
 ```json
 {
@@ -58,8 +62,8 @@ All machine-specific paths and proxy settings live outside the repository, eithe
   "cursorPath": "~/.cache/chatgpt-to-nmem/cursor.json",
   "tokenCachePath": "/tmp/cg_token.txt",
   "httpsProxy": "http://127.0.0.1:7890",
-  "routineMemoryPath": "/optional/path/to/routine/MEMORY.md",
   "archiveDir": "/optional/path/to/archive",
+  "routineMemoryPath": "/optional/path/to/routine/MEMORY.md",
   "scheduledCheckpointPath": "/optional/path/to/checkpoint.json"
 }
 ```
@@ -71,11 +75,9 @@ All machine-specific paths and proxy settings live outside the repository, eithe
 | `CHATGPT_SYNC_CURSOR` | `cursorPath` | `~/.cache/chatgpt-to-nmem/cursor.json` | Durable incremental sync cursor |
 | `CHATGPT_TOKEN_CACHE` | `tokenCachePath` | `/tmp/cg_token.txt` | Cached ChatGPT Bearer JWT path |
 | `HTTPS_PROXY` | `httpsProxy` | *(unset)* | Optional HTTP/HTTPS proxy for ChatGPT API |
+| `CHATGPT_SYNC_ARCHIVE_DIR` | `archiveDir` | *(unset)* | Optional local archive root (`<YYYY-MM-DD>/{raw,json,md}/` + `INDEX.md`) |
 | `CHATGPT_SYNC_ROUTINE_MEMORY` | `routineMemoryPath` | *(unset)* | Optional cold-start bootstrap watermark (`last_run_utc`) |
-| `CHATGPT_SYNC_ARCHIVE_DIR` | `archiveDir` | *(unset)* | Optional cold-start archive directory |
 | `CHATGPT_SYNC_SCHEDULED_CHECKPOINT` | `scheduledCheckpointPath` | *(unset)* | Optional cold-start verified checkpoint JSON |
-
-> On cold start (when no cursor file exists yet), `chatgpt-sync` takes the earliest available configured bootstrap watermark, or falls back to a 24-hour lookback—it never performs a full historical import automatically.
 
 ## Tests
 

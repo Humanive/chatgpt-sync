@@ -5,9 +5,16 @@
 // a local Nowledge Mem server using temporary synthetic UUIDs (auto-deleted).
 
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import {
+  acquireArchiveLock,
+  cleanConversation,
+  regenerateArchiveIndex,
+  renderMd,
+  writeConversationToArchive,
+} from '../src/archive.mjs';
 import {
   alignStoredToLive,
   computeNextCursorState,
@@ -366,9 +373,139 @@ async function runTests() {
     ]);
     const r2 = await syncOneConversation({ id: id2, fetchDetail: async () => ({ data: finalRaw, bytes: 250 }), reqNmem: mock2.reqNmem });
     assert.equal(r2.action, 'sync_active_branch_thread');
-    assert.ok(r2.activeBranchThreadId.startsWith(`${tid2}-active-`));
+    assert.equal(r2.activeBranchThreadId, `${tid2}-active`);
     assert.equal(mock2.store.get(tid2).messages[1].content, 'truncated streaming prefix over 20 chars');
     assert.equal(mock2.store.get(r2.activeBranchThreadId).messages[1].content, 'truncated streaming prefix over 20 chars finalized!');
+
+    // Subsequent turn on the same memory-linked chat appends cleanly to the SAME -active thread
+    const nextRaw = buildRaw(id2, 'Mock Memory Linked', [
+      { id: 'u1', role: 'user', text: 'q', create_time: Date.parse(ts1) / 1000 },
+      { id: 'a1', role: 'assistant', text: 'truncated streaming prefix over 20 chars finalized!', create_time: Date.parse(ts2) / 1000 },
+      { id: 'u2', role: 'user', text: 'follow-up', create_time: Date.parse('2026-01-15T10:03:00.000Z') / 1000 },
+    ]);
+    const r3 = await syncOneConversation({ id: id2, fetchDetail: async () => ({ data: nextRaw, bytes: 280 }), reqNmem: mock2.reqNmem });
+    assert.equal(r3.action, 'sync_active_branch_thread');
+    assert.equal(r3.activeBranchThreadId, `${tid2}-active`);
+    assert.equal(r3.written, 1);
+    assert.equal(mock2.store.get(`${tid2}-active`).messages.length, 3);
+  });
+
+  console.log('=== 3b. Local archive sink, atomic writes, lockfile, and dual-destination partial failure retry ===');
+  await check('archive sink writes lossless raw + cleaned JSON + LaTeX MD + INDEX.md and dedups repeats', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cg-arch-test-'));
+    try {
+      const id = '44444444-4444-4444-8444-444444444444';
+      const raw = buildRaw(id, 'Math & Code Test', [
+        { id: 'u1', role: 'user', text: 'Show formula', create_time: Date.parse('2026-01-15T10:00:00Z') / 1000 },
+        { id: 'a1', role: 'assistant', text: 'Inline \\(x^2\\) and block:\n\\[a + b = c\\]', create_time: Date.parse('2026-01-15T10:00:05Z') / 1000 },
+      ]);
+      raw.create_time = Date.parse('2026-01-15T10:00:00Z') / 1000;
+      raw.update_time = Date.parse('2026-01-15T10:00:05Z') / 1000;
+      const rawText = JSON.stringify(raw);
+
+      const w1 = await writeConversationToArchive({ archiveDir: dir, raw, rawText });
+      assert.equal(w1.action, 'created');
+      assert.equal(w1.indexDirty, true);
+      assert.equal(w1.date, '2026-01-15');
+      const md = await readFile(w1.mdPath, 'utf8');
+      assert.ok(md.includes('$x^2$'));
+      assert.ok(md.includes('$$\na + b = c\n$$'));
+      const rawSaved = await readFile(w1.rawPath, 'utf8');
+      assert.equal(rawSaved, rawText);
+
+      const idx = await regenerateArchiveIndex(dir);
+      assert.equal(idx.files, 1);
+      assert.equal(idx.uniqueConversations, 1);
+      assert.equal(idx.totalMessages, 2);
+
+      // Exact repeat -> skipped_no_change
+      const w2 = await writeConversationToArchive({ archiveDir: dir, raw, rawText });
+      assert.equal(w2.action, 'skipped_no_change');
+      assert.equal(w2.indexDirty, false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  await check('advisory archive lock blocks concurrent writer and recovers stale dead-PID lock', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cg-lock-test-'));
+    try {
+      const l1 = await acquireArchiveLock(dir);
+      await assert.rejects(() => acquireArchiveLock(dir), /holds archive lock/);
+      await l1.release();
+
+      // Simulate stale lock from non-existent PID
+      await writeFile(join(dir, '.chatgpt-sync.lock'), JSON.stringify({ pid: 999999999, started_at: '2020-01-01T00:00:00Z' }));
+      const l2 = await acquireArchiveLock(dir);
+      await l2.release();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  await check('dual-destination single fetch: partial Nowledge failure holds cursor, retry is idempotent', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cg-dual-test-'));
+    try {
+      const id = '55555555-5555-4555-8555-555555555555';
+      const raw = buildRaw(id, 'Dual Sink Retry Test', [
+        { id: 'u1', role: 'user', text: 'hello dual', create_time: Date.parse('2026-01-15T10:00:00Z') / 1000 },
+        { id: 'a1', role: 'assistant', text: 'world dual', create_time: Date.parse('2026-01-15T10:00:05Z') / 1000 },
+      ]);
+      raw.create_time = Date.parse('2026-01-15T10:00:00Z') / 1000;
+      raw.update_time = Date.parse('2026-01-15T10:00:05Z') / 1000;
+      const rawText = JSON.stringify(raw);
+
+      let fetches = 0;
+      const fetchDetail = async () => {
+        fetches++;
+        return { data: raw, text: rawText, bytes: rawText.length };
+      };
+
+      // Attempt 1: Archive succeeds, Nowledge fails -> overall error, cursor NOT advanced
+      const failNmem = async () => { throw new Error('ECONNREFUSED'); };
+      const r1 = await syncOneConversation({
+        id,
+        listUpdateTime: '2026-01-15T10:00:05.000Z',
+        archiveDir: dir,
+        fetchDetail,
+        reqNmem: failNmem,
+      });
+      assert.equal(fetches, 1);
+      assert.equal(r1.archive.action, 'created');
+      assert.equal(r1.action, 'error');
+      const c1 = computeNextCursorState({
+        existingCursor: { version: 1, cursor_utc: '2026-01-15T09:00:00.000Z', synced_update_times: {}, pending_retry_ids: {} },
+        runSnapshotUtc: '2026-01-15T10:05:00.000Z',
+        results: [r1],
+        dryRun: false,
+      });
+      assert.equal(c1.cursorAdvanced, false);
+      assert.equal(c1.state.pending_retry_ids[id].reason, 'error');
+
+      // Attempt 2: Nowledge recovers -> Archive dedups (skipped_no_change), Nowledge creates, cursor advances!
+      const { reqNmem } = createMockNmem();
+      const r2 = await syncOneConversation({
+        id,
+        listUpdateTime: '2026-01-15T10:00:05.000Z',
+        archiveDir: dir,
+        fetchDetail,
+        reqNmem,
+      });
+      assert.equal(fetches, 2);
+      assert.equal(r2.archive.action, 'skipped_no_change');
+      assert.equal(r2.action, 'create');
+      assert.equal(r2.written, 2);
+      const c2 = computeNextCursorState({
+        existingCursor: c1.state,
+        runSnapshotUtc: '2026-01-15T10:06:00.000Z',
+        results: [r2],
+        dryRun: false,
+      });
+      assert.equal(c2.cursorAdvanced, true);
+      assert.equal(c2.pendingRetryCount, 0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   console.log('=== 4. Pagination, synthetic bootstrap, config & durable cursor tests ===');
