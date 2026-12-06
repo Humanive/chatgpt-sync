@@ -19,22 +19,30 @@ Fast, zero-dependency, on-demand incremental sync from ChatGPT (`chatgpt.com/bac
 
 ## Requirements
 
-- macOS with Node.js `>= 24.0.0`
+- Node.js `>= 24.0.0`
 - Local Nowledge Mem server running on `http://127.0.0.1:14242` (configurable via `NMEM_API_URL`)
-- Existing authorized ChatGPT session (cached JWT or signed-in local Aside/Chrome Chromium profile)
+- An authorized ChatGPT Bearer access token via one of:
+  1. `CHATGPT_ACCESS_TOKEN` environment variable (recommended cross-platform path), or
+  2. Cached local token file (`~/.cache/chatgpt-sync/token` by default, mode `0600`, overridable via `CHATGPT_TOKEN_CACHE` / `tokenCachePath`), or
+  3. Optional macOS local browser session refresh (`--refresh-auth`) from your own signed-in Chrome/Aside profile
 
 ## Installation
 
-Recommended (no npm publish required): symlink the executable launcher onto `$HOME/.local/bin`:
+Install globally from npm (once published):
+
+```bash
+npm install -g @humanive/chatgpt-sync
+chatgpt-sync --version
+```
+
+Or run from a local source checkout:
 
 ```bash
 chmod +x ./bin/chatgpt-sync
 ln -sf "$(pwd)/bin/chatgpt-sync" "$HOME/.local/bin/chatgpt-sync"
 ```
 
-Alternative local install options (without publishing to npm):
-- `npm link` from the repo root (installs `chatgpt-sync` into your Node global `bin/`)
-- Direct invocation: `node --no-warnings /path/to/chatgpt-sync/src/sync-chatgpt-now.mjs`
+See [docs/npm-publishing.md](docs/npm-publishing.md) for OIDC release automation.
 
 ## Usage
 
@@ -60,7 +68,7 @@ All machine-specific paths and proxy settings live outside the repository in env
 {
   "nmemApiUrl": "http://127.0.0.1:14242",
   "cursorPath": "~/.cache/chatgpt-to-nmem/cursor.json",
-  "tokenCachePath": "/tmp/cg_token.txt",
+  "tokenCachePath": "~/.cache/chatgpt-sync/token",
   "httpsProxy": "http://127.0.0.1:7890",
   "archiveDir": "/optional/path/to/archive",
   "routineMemoryPath": "/optional/path/to/routine/MEMORY.md",
@@ -73,7 +81,8 @@ All machine-specific paths and proxy settings live outside the repository in env
 | `CHATGPT_SYNC_CONFIG` | — | `~/.config/chatgpt-sync/config.json` | Local untracked config path |
 | `NMEM_API_URL` | `nmemApiUrl` | `http://127.0.0.1:14242` | Local Nowledge Mem REST base URL |
 | `CHATGPT_SYNC_CURSOR` | `cursorPath` | `~/.cache/chatgpt-to-nmem/cursor.json` | Durable incremental sync cursor |
-| `CHATGPT_TOKEN_CACHE` | `tokenCachePath` | `/tmp/cg_token.txt` | Cached ChatGPT Bearer JWT path |
+| `CHATGPT_ACCESS_TOKEN` | — | *(unset)* | Explicit authorized ChatGPT Bearer access token (checked first) |
+| `CHATGPT_TOKEN_CACHE` | `tokenCachePath` | `~/.cache/chatgpt-sync/token` | Cached ChatGPT Bearer JWT path (override if using a custom path) |
 | `HTTPS_PROXY` | `httpsProxy` | *(unset)* | Optional HTTP/HTTPS proxy for ChatGPT API |
 | `CHATGPT_SYNC_ARCHIVE_DIR` | `archiveDir` | *(unset)* | Optional local archive root (`<YYYY-MM-DD>/{raw,json,md}/` + `INDEX.md`) |
 | `CHATGPT_SYNC_ROUTINE_MEMORY` | `routineMemoryPath` | *(unset)* | Optional cold-start bootstrap watermark (`last_run_utc`) |

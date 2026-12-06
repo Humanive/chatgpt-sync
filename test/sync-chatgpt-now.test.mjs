@@ -24,6 +24,7 @@ import {
   listChangedConversations,
   loadCursorFile,
   loadRuntimeConfig,
+  parseArgs,
   readNmemMessages,
   resolveBootstrapCutoff,
   saveCursorFile,
@@ -574,6 +575,19 @@ async function runTests() {
       assert.equal(loaded.pending_retry_ids.bad1.reason, 'error');
     } finally {
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  await check('parses --version/-V flags and defaults tokenCachePath outside world-readable /tmp', async () => {
+    assert.equal(parseArgs(['--version']).version, true);
+    assert.equal(parseArgs(['-V']).version, true);
+    const prev = process.env.CHATGPT_TOKEN_CACHE;
+    delete process.env.CHATGPT_TOKEN_CACHE;
+    try {
+      const cfg = await loadRuntimeConfig(join(tmpdir(), 'nonexistent-chatgpt-sync-config.json'));
+      assert.ok(!cfg.tokenCachePath.startsWith('/tmp/'), `Expected non-/tmp default, got ${cfg.tokenCachePath}`);
+    } finally {
+      if (prev !== undefined) process.env.CHATGPT_TOKEN_CACHE = prev;
     }
   });
 
