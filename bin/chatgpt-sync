@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Resolve symlinked launcher path to find the repository root reliably.
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  TARGET="$(readlink "$SOURCE")"
+  case "$TARGET" in
+    /*) SOURCE="$TARGET" ;;
+    *)  SOURCE="$DIR/$TARGET" ;;
+  esac
+done
+REPO_ROOT="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
+
+# If HTTPS_PROXY is not explicitly set, optionally load `httpsProxy` from local
+# untracked config (~/.config/chatgpt-sync/config.json) so Node's env proxy
+# works out of the box without hardcoding machine-specific proxy settings.
+CONFIG_PATH="${CHATGPT_SYNC_CONFIG:-$HOME/.config/chatgpt-sync/config.json}"
+if [ -z "${HTTPS_PROXY:-}" ] && [ -z "${https_proxy:-}" ] && [ -f "$CONFIG_PATH" ]; then
+  CFG_PROXY="$(node -e '
+    const fs = require("node:fs");
+    try {
+      const c = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+      if (typeof c.httpsProxy === "string" && c.httpsProxy.trim()) process.stdout.write(c.httpsProxy.trim());
+    } catch {}
+  ' "$CONFIG_PATH" 2>/dev/null || true)"
+  if [ -n "$CFG_PROXY" ]; then
+    export HTTPS_PROXY="$CFG_PROXY"
+  fi
+fi
+
+if [ -n "${HTTPS_PROXY:-}" ] || [ -n "${https_proxy:-}" ] || [ -n "${HTTP_PROXY:-}" ] || [ -n "${http_proxy:-}" ]; then
+  export NODE_USE_ENV_PROXY=1
+  if [ -z "${NO_PROXY:-}" ] && [ -z "${no_proxy:-}" ]; then
+    export NO_PROXY="127.0.0.1,localhost"
+  fi
+fi
+
+exec node --no-warnings "$REPO_ROOT/src/sync-chatgpt-now.mjs" "$@"

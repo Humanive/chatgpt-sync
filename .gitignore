@@ -1,0 +1,15 @@
+# OS & editor files
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Local runtime state, logs, caches, and config
+.env
+.env.*
+config.json
+cursor.json
+*.log
+*.tmp
+tmp/
+node_modules/

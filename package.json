@@ -1,0 +1,18 @@
+{
+  "name": "chatgpt-sync",
+  "version": "0.1.0",
+  "private": true,
+  "description": "On-demand incremental sync from ChatGPT to local Nowledge Mem",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "chatgpt-sync": "./bin/chatgpt-sync"
+  },
+  "scripts": {
+    "start": "node --no-warnings ./src/sync-chatgpt-now.mjs",
+    "test": "node --no-warnings ./test/sync-chatgpt-now.test.mjs",
+    "test:live": "node --no-warnings ./test/sync-chatgpt-now.test.mjs --live"
+  }
+}
