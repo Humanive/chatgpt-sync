@@ -44,7 +44,7 @@ import {
 
 const DEFAULT_CONFIG_PATH = join(homedir(), '.config', 'chatgpt-sync', 'config.json');
 const DEFAULT_CURSOR_PATH = join(homedir(), '.cache', 'chatgpt-to-nmem', 'cursor.json');
-const DEFAULT_TOKEN_CACHE_PATH = '/tmp/cg_token.txt';
+const DEFAULT_TOKEN_CACHE_PATH = join(homedir(), '.cache', 'chatgpt-sync', 'token');
 const DEFAULT_NMEM_ORIGIN = 'http://127.0.0.1:14242';
 const UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36';
@@ -604,6 +604,8 @@ async function fetchFreshToken() {
 async function getToken(forceRefresh, tokenCachePath) {
   const t0 = performance.now();
   if (!forceRefresh) {
+    const envTok = (process.env.CHATGPT_ACCESS_TOKEN || '').trim();
+    if (envTok) return { token: envTok, source: 'env:CHATGPT_ACCESS_TOKEN', ms: Math.round(performance.now() - t0) };
     const cached = await readCachedToken(tokenCachePath);
     if (cached) return { token: cached, source: 'cached-jwt', ms: Math.round(performance.now() - t0) };
   }
@@ -1370,6 +1372,16 @@ export async function syncOneConversation({
   };
 }
 
+async function readCliVersion() {
+  try {
+    const pkgPath = fileURLToPath(new URL('../package.json', import.meta.url));
+    const parsed = JSON.parse(await readFile(pkgPath, 'utf8'));
+    return typeof parsed.version === 'string' && parsed.version ? parsed.version : '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+}
+
 function printHelp() {
   console.log(`Usage: chatgpt-sync [options]
 
@@ -1383,7 +1395,8 @@ Options:
   --dry-run             Inspect & plan without writing or advancing cursor
   --cursor <path>       Override cursor file path (default: ~/.cache/chatgpt-to-nmem/cursor.json)
   --config <path>       Override local JSON config path (default: ~/.config/chatgpt-sync/config.json)
-  --refresh-auth        Force fresh local Chromium cookie refresh via /api/auth/session
+  --refresh-auth        Force fresh local macOS Chromium session refresh via /api/auth/session
+  -V, --version         Show CLI version
   -h, --help            Show this help`);
 }
 
@@ -1393,12 +1406,15 @@ export function parseArgs(argv) {
     configPath: null,
     dryRun: false,
     refreshAuth: false,
+    version: false,
     help: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '-h' || a === '--help') {
       opts.help = true;
+    } else if (a === '-V' || a === '--version') {
+      opts.version = true;
     } else if (a === '--cursor') {
       opts.cursorPath = argv[++i] || '';
       if (!opts.cursorPath) throw new Error('Missing value for --cursor');
@@ -1419,6 +1435,10 @@ export function parseArgs(argv) {
 async function main() {
   const tStart = performance.now();
   const opts = parseArgs(process.argv.slice(2));
+  if (opts.version) {
+    console.log(await readCliVersion());
+    return;
+  }
   if (opts.help) {
     printHelp();
     return;

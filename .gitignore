@@ -13,3 +13,4 @@ cursor.json
 *.tmp
 tmp/
 node_modules/
+.npm-release/

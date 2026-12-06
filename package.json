@@ -1,18 +1,45 @@
 {
-  "name": "chatgpt-sync",
+  "name": "@humanive/chatgpt-sync",
   "version": "0.1.0",
-  "private": true,
-  "description": "On-demand incremental sync from ChatGPT to local Nowledge Mem",
+  "description": "On-demand incremental sync from ChatGPT to local archive and Nowledge Mem",
+  "keywords": [
+    "chatgpt",
+    "sync",
+    "nowledge-mem",
+    "archive",
+    "cli",
+    "humanive"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Humanive/chatgpt-sync.git"
+  },
+  "homepage": "https://github.com/Humanive/chatgpt-sync#readme",
+  "bugs": {
+    "url": "https://github.com/Humanive/chatgpt-sync/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  },
   "type": "module",
   "engines": {
     "node": ">=24.0.0"
   },
   "bin": {
-    "chatgpt-sync": "./bin/chatgpt-sync"
+    "chatgpt-sync": "bin/chatgpt-sync"
   },
+  "files": [
+    "bin",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "start": "node --no-warnings ./src/sync-chatgpt-now.mjs",
     "test": "node --no-warnings ./test/sync-chatgpt-now.test.mjs",
+    "test:pack": "node scripts/pack-smoke.mjs",
     "test:live": "node --no-warnings ./test/sync-chatgpt-now.test.mjs --live"
   }
 }
